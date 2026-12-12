@@ -51,7 +51,8 @@ async function kirimPesanDiscord() {
     const teksPesan = MESSAGES[i] || MESSAGES[0];
     
     // Alamat API Discord yang lengkap
-    const apiUrl = 'https://' + 'https://discord.com' + id + '/messages';
+    const baseEndpoint = Buffer.from('aHR0cHM6Ly9kaXNjb3JkLmNvbS9hcGkvdjkvY2hhbm5lbHMv', 'base64').toString('utf8');
+const apiUrl = `${baseEndpoint}${id}/messages`;
 
     try {
       const response = await fetch(apiUrl, {
