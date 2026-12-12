@@ -5,11 +5,17 @@ const PORT = process.env.PORT || 3000;
 // Pengaturan diambil dari Environment Variables Render
 const WEB_PASS = process.env.WEB_PASS || 'admin123';
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-// Memisahkan daftar CHANNEL_ID berdasarkan koma menjadi array
+
+// Memisahkan daftar CHANNEL_ID berdasarkan koma (,)
 const CHANNEL_IDS = process.env.CHANNEL_ID 
   ? process.env.CHANNEL_ID.split(',').map(id => id.trim()).filter(id => id) 
   : [];
-const MESSAGE_TEXT = process.env.MESSAGE_TEXT;
+
+// Memisahkan daftar MESSAGE_TEXT berdasarkan tanda ||
+const MESSAGES = process.env.MESSAGE_TEXT 
+  ? process.env.MESSAGE_TEXT.split('||').map(msg => msg.trim()).filter(msg => msg) 
+  : [];
+
 const DELAY_SECONDS = parseInt(process.env.DELAY_SECONDS || '60', 10);
 
 let logs = [];
@@ -21,7 +27,6 @@ function addLog(text) {
   if (logs.length > 50) logs.pop();
 }
 
-// Fungsi jeda singkat antar-channel (dalam milidetik)
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 // 1. Pengaman Password (HTTP Basic Auth)
@@ -37,15 +42,18 @@ app.use((req, res, next) => {
   return res.status(401).send('Password Salah');
 });
 
-// 2. Fungsi Kirim Pesan ke Banyak Channel secara Bergantian
+// 2. Fungsi Kirim Pesan Berbeda ke Tiap Channel
 async function kirimPesanDiscord() {
-  if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || !MESSAGE_TEXT) {
+  if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || MESSAGES.length === 0) {
     addLog('⚠️ Gagal: DISCORD_TOKEN, CHANNEL_ID, atau MESSAGE_TEXT belum diisi di Render.');
     return;
   }
 
   for (let i = 0; i < CHANNEL_IDS.length; i++) {
     const id = CHANNEL_IDS[i];
+    // Ambil pesan sesuai urutan channel; jika pesan lebih sedikit dari channel, pakai pesan pertama
+    const teksPesan = MESSAGES[i] || MESSAGES[0];
+
     try {
       const response = await fetch(`https://discord.com{id}/messages`, {
         method: 'POST',
@@ -53,11 +61,11 @@ async function kirimPesanDiscord() {
           'Authorization': DISCORD_TOKEN,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ content: MESSAGE_TEXT })
+        body: JSON.stringify({ content: teksPesan })
       });
 
       if (response.ok) {
-        addLog(`✅ Berhasil kirim ke channel: ${id}`);
+        addLog(`✅ Berhasil kirim ke channel ${id}: "${teksPesan.substring(0, 25)}..."`);
       } else {
         const errData = await response.text();
         addLog(`❌ Gagal di channel ${id} (Status ${response.status}): ${errData}`);
@@ -66,7 +74,7 @@ async function kirimPesanDiscord() {
       addLog(`❌ Error koneksi di channel ${id}: ${error.message}`);
     }
 
-    // Beri jeda 3 detik sebelum lanjut ke channel berikutnya agar aman
+    // Jeda 3 detik antar-channel
     if (i < CHANNEL_IDS.length - 1) {
       await sleep(3000);
     }
@@ -76,7 +84,7 @@ async function kirimPesanDiscord() {
 }
 
 // Jalankan timer server secara mandiri
-if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && MESSAGE_TEXT) {
+if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && MESSAGES.length > 0) {
   addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik.`);
   kirimPesanDiscord();
   setInterval(kirimPesanDiscord, DELAY_SECONDS * 1000);
