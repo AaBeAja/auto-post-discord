@@ -5,9 +5,11 @@ const PORT = process.env.PORT || 3000;
 // Pengaturan diambil dari Environment Variables Render
 const WEB_PASS = process.env.WEB_PASS || 'admin123';
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const CHANNEL_ID = process.env.CHANNEL_ID;
+// Memisahkan daftar CHANNEL_ID berdasarkan koma menjadi array
+const CHANNEL_IDS = process.env.CHANNEL_ID 
+  ? process.env.CHANNEL_ID.split(',').map(id => id.trim()).filter(id => id) 
+  : [];
 const MESSAGE_TEXT = process.env.MESSAGE_TEXT;
-// Default jeda 60 detik jika tidak diisi
 const DELAY_SECONDS = parseInt(process.env.DELAY_SECONDS || '60', 10);
 
 let logs = [];
@@ -16,8 +18,11 @@ let nextPostTime = null;
 function addLog(text) {
   const waktu = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
   logs.unshift(`[${waktu} WIB] ${text}`);
-  if (logs.length > 50) logs.pop(); // Simpan 50 log terakhir
+  if (logs.length > 50) logs.pop();
 }
+
+// Fungsi jeda singkat antar-channel (dalam milidetik)
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 // 1. Pengaman Password (HTTP Basic Auth)
 app.use((req, res, next) => {
@@ -32,46 +37,54 @@ app.use((req, res, next) => {
   return res.status(401).send('Password Salah');
 });
 
-// 2. Fungsi Kirim Pesan ke Discord di Belakang Layar (Server)
+// 2. Fungsi Kirim Pesan ke Banyak Channel secara Bergantian
 async function kirimPesanDiscord() {
-  if (!DISCORD_TOKEN || !CHANNEL_ID || !MESSAGE_TEXT) {
+  if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || !MESSAGE_TEXT) {
     addLog('⚠️ Gagal: DISCORD_TOKEN, CHANNEL_ID, atau MESSAGE_TEXT belum diisi di Render.');
     return;
   }
 
-  try {
-    const response = await fetch(`https://discord.com{CHANNEL_ID}/messages`, {
-      method: 'POST',
-      headers: {
-        'Authorization': DISCORD_TOKEN,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ content: MESSAGE_TEXT })
-    });
+  for (let i = 0; i < CHANNEL_IDS.length; i++) {
+    const id = CHANNEL_IDS[i];
+    try {
+      const response = await fetch(`https://discord.com{id}/messages`, {
+        method: 'POST',
+        headers: {
+          'Authorization': DISCORD_TOKEN,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ content: MESSAGE_TEXT })
+      });
 
-    if (response.ok) {
-      addLog('✅ Berhasil mengirim pesan ke Discord!');
-    } else {
-      const errData = await response.text();
-      addLog(`❌ Gagal (Status ${response.status}): ${errData}`);
+      if (response.ok) {
+        addLog(`✅ Berhasil kirim ke channel: ${id}`);
+      } else {
+        const errData = await response.text();
+        addLog(`❌ Gagal di channel ${id} (Status ${response.status}): ${errData}`);
+      }
+    } catch (error) {
+      addLog(`❌ Error koneksi di channel ${id}: ${error.message}`);
     }
-  } catch (error) {
-    addLog(`❌ Error koneksi: ${error.message}`);
+
+    // Beri jeda 3 detik sebelum lanjut ke channel berikutnya agar aman
+    if (i < CHANNEL_IDS.length - 1) {
+      await sleep(3000);
+    }
   }
   
   nextPostTime = Date.now() + (DELAY_SECONDS * 1000);
 }
 
 // Jalankan timer server secara mandiri
-if (DISCORD_TOKEN && CHANNEL_ID && MESSAGE_TEXT) {
-  addLog(`🚀 Server dimulai. Mengirim pesan pertama, lalu ulang tiap ${DELAY_SECONDS} detik.`);
+if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && MESSAGE_TEXT) {
+  addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik.`);
   kirimPesanDiscord();
   setInterval(kirimPesanDiscord, DELAY_SECONDS * 1000);
 } else {
   addLog('⏸️ Bot standby. Silakan lengkapi Environment Variables di dashboard Render.');
 }
 
-// 3. Halaman Web Dashboard Khusus Pantau Log (Tidak mereset timer saat dibuka)
+// 3. Halaman Web Dashboard Khusus Pantau Log
 app.get('/', (req, res) => {
   const sisaDetik = nextPostTime ? Math.max(0, Math.round((nextPostTime - Date.now()) / 1000)) : 0;
   res.send(`
@@ -93,7 +106,7 @@ app.get('/', (req, res) => {
       <h2>🤖 Auto-Post Server Monitor</h2>
       <div class="card">
         <div>Status Timer: <span class="timer">Kirim berikutnya dalam ~${sisaDetik} detik</span></div>
-        <div style="font-size: 0.9em; color: #aaa; margin-top: 5px;">Interval: Setiap ${DELAY_SECONDS} detik | Channel ID: ${CHANNEL_ID || 'Belum diatur'}</div>
+        <div style="font-size: 0.9em; color: #aaa; margin-top: 5px;">Interval: Setiap ${DELAY_SECONDS} detik | Total Target: ${CHANNEL_IDS.length} Channel</div>
         <br>
         <button onclick="location.reload()">🔄 Refresh Log</button>
       </div>
