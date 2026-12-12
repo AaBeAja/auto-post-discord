@@ -3,6 +3,18 @@ const fs = require('fs').promises;
 const path = require('path');
 const fetch = require('node-fetch');
 const app = express();
+app.use((req, res, next) => {
+  const auth = req.headers.authorization;
+  if (!auth) {
+    res.set('WWW-Authenticate', 'Basic realm="Area Terkunci"');
+    return res.status(401).send('Akses Ditolak');
+  }
+  const [user, pass] = Buffer.from(auth.split(' ')[1], 'base64').toString().split(':');
+  if (user === 'admin' && pass === process.env.WEB_PASS) return next();
+  res.set('WWW-Authenticate', 'Basic realm="Area Terkunci"');
+  return res.status(401).send('Password Salah');
+});
+
 const port = 3000;
 const DB_FILE = './db.json';
 
