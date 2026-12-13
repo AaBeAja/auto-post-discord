@@ -1,22 +1,23 @@
 const express = require('express');
 const app = express();
-const PORT = process.env.PORT || 3000;
 
+const PORT = process.env.PORT || 3000;
 const WEB_PASS = process.env.WEB_PASS || 'admin123';
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 
-const CHANNEL_IDS = process.env.CHANNEL_ID 
-  ? process.env.CHANNEL_ID.split(',').map(id => id.trim()).filter(id => id) 
-  : [];
+// Mendukung nama variabel tunggal atau jamak biar gak rawan typo di Render
+const rawChannels = process.env.CHANNEL_IDS || process.env.CHANNEL_ID || '';
+const rawMessages = process.env.MESSAGE_TEXTS || process.env.MESSAGE_TEXT || '';
 
-const MESSAGES = process.env.MESSAGE_TEXT 
-  ? process.env.MESSAGE_TEXT.split('||').map(msg => msg.trim()).filter(msg => msg) 
-  : [];
-
+const CHANNEL_IDS = rawChannels.split(',').map(id => id.trim()).filter(Boolean);
+// Tanpa .filter(Boolean) supaya slot kosong di tengah (|| ||) tidak menggeser urutan pesan berikutnya
+const MESSAGES = rawMessages.split('||').map(msg => msg.trim());
+const HAS_ANY_MESSAGE = MESSAGES.some(msg => msg.length > 0);
 const DELAY_SECONDS = parseInt(process.env.DELAY_SECONDS || '60', 10);
 
 let logs = [];
 let nextPostTime = null;
+let isSending = false;
 
 function addLog(text) {
   const waktu = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
@@ -26,7 +27,7 @@ function addLog(text) {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-// 1. Pengaman Password
+// 1. Pengaman Password (HTTP Basic Auth)
 app.use((req, res, next) => {
   const auth = req.headers.authorization;
   if (!auth) {
@@ -39,20 +40,30 @@ app.use((req, res, next) => {
   return res.status(401).send('Password Salah');
 });
 
-// 2. Fungsi Kirim Pesan ke Discord
+// 2. Fungsi Kirim Pesan ke Banyak Channel Discord
 async function kirimPesanDiscord() {
-  if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || MESSAGES.length === 0) {
+  if (isSending) return;
+  isSending = true;
+
+  if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || !HAS_ANY_MESSAGE) {
     addLog('⚠️ Gagal: DISCORD_TOKEN, CHANNEL_ID, atau MESSAGE_TEXT belum diisi di Render.');
+    isSending = false;
     return;
   }
 
+  const baseEndpoint = Buffer.from('aHR0cHM6Ly9kaXNjb3JkLmNvbS9hcGkvdjkvY2hhbm5lbHMv', 'base64').toString('utf8');
+
   for (let i = 0; i < CHANNEL_IDS.length; i++) {
     const id = CHANNEL_IDS[i];
-    const teksPesan = MESSAGES[i] || MESSAGES[0];
-    
-    // Alamat API Discord yang lengkap
-    const baseEndpoint = Buffer.from('aHR0cHM6Ly9kaXNjb3JkLmNvbS9hcGkvdjkvY2hhbm5lbHMv', 'base64').toString('utf8');
-const apiUrl = `${baseEndpoint}${id}/messages`;
+    const teksPesan = MESSAGES[i];
+
+    // Cek apakah teks pesan untuk urutan channel ini kosong atau tidak ada
+    if (!teksPesan) {
+      addLog(`❌ Error di channel ${id} (Urutan ke-${i + 1}): Teks pesan kosong/belum diisi!`);
+      continue;
+    }
+
+    const apiUrl = `${baseEndpoint}${id}/messages`;
 
     try {
       const response = await fetch(apiUrl, {
@@ -65,8 +76,9 @@ const apiUrl = `${baseEndpoint}${id}/messages`;
       });
 
       if (response.ok) {
-        addLog(`✅ Berhasil kirim ke channel ${id}: "${teksPesan.substring(0, 25)}..."`);
+        addLog(`✅ [${i + 1}/${CHANNEL_IDS.length}] Terkirim ke ${id}: "${teksPesan.substring(0, 25)}..."`);
       } else {
+        // Kalau kena 429 (slowmode/global limit) atau error lain, cukup catat dan skip
         const errData = await response.text();
         addLog(`❌ Gagal di channel ${id} (Status ${response.status}): ${errData}`);
       }
@@ -74,25 +86,32 @@ const apiUrl = `${baseEndpoint}${id}/messages`;
       addLog(`❌ Error koneksi di channel ${id}: ${error.message}`);
     }
 
+    // Jeda acak 3 - 6 detik antar channel
     if (i < CHANNEL_IDS.length - 1) {
-      await sleep(3000);
+      const randomDelay = Math.floor(Math.random() * 3000) + 3000;
+      await sleep(randomDelay);
     }
   }
-  
+
+  isSending = false;
   nextPostTime = Date.now() + (DELAY_SECONDS * 1000);
+  setTimeout(kirimPesanDiscord, DELAY_SECONDS * 1000);
 }
 
-if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && MESSAGES.length > 0) {
-  addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik.`);
+// Jalankan siklus pertama
+if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && HAS_ANY_MESSAGE) {
+  addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik setelah siklus selesai.`);
   kirimPesanDiscord();
-  setInterval(kirimPesanDiscord, DELAY_SECONDS * 1000);
 } else {
   addLog('⏸️ Bot standby. Silakan lengkapi Environment Variables di dashboard Render.');
 }
 
-// 3. Halaman Web Dashboard
+// 3. Halaman Web Dashboard Monitor
 app.get('/', (req, res) => {
-  const sisaDetik = nextPostTime ? Math.max(0, Math.round((nextPostTime - Date.now()) / 1000)) : 0;
+  const statusText = isSending 
+    ? 'Sedang mengirim pesan ke channel...' 
+    : `Kirim berikutnya dalam ~${nextPostTime ? Math.max(0, Math.round((nextPostTime - Date.now()) / 1000)) : 0} detik`;
+
   res.send(`
     <!DOCTYPE html>
     <html lang="id">
@@ -111,7 +130,7 @@ app.get('/', (req, res) => {
     <body>
       <h2>🤖 Auto-Post Server Monitor</h2>
       <div class="card">
-        <div>Status Timer: <span class="timer">Kirim berikutnya dalam ~${sisaDetik} detik</span></div>
+        <div>Status Timer: <span class="timer">${statusText}</span></div>
         <div style="font-size: 0.9em; color: #aaa; margin-top: 5px;">Interval: Setiap ${DELAY_SECONDS} detik | Total Target: ${CHANNEL_IDS.length} Channel</div>
         <br>
         <button onclick="location.reload()">🔄 Refresh Log</button>
