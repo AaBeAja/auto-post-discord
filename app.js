@@ -10,10 +10,16 @@ const rawChannels = process.env.CHANNEL_IDS || process.env.CHANNEL_ID || '';
 const rawMessages = process.env.MESSAGE_TEXTS || process.env.MESSAGE_TEXT || '';
 
 const CHANNEL_IDS = rawChannels.split(',').map(id => id.trim()).filter(Boolean);
-// Tanpa .filter(Boolean) supaya slot kosong di tengah (|| ||) tidak menggeser urutan pesan berikutnya
+// Tanpa .filter(Boolean) supaya slot kosong di tengah (|| ||) tidak menggeser urutan pesan
 const MESSAGES = rawMessages.split('||').map(msg => msg.trim());
 const HAS_ANY_MESSAGE = MESSAGES.some(msg => msg.length > 0);
-const DELAY_SECONDS = parseInt(process.env.DELAY_SECONDS || '60', 10);
+
+// Validasi angka delay supaya aman kalau env kosong atau salah ketik
+const parsedDelay = parseInt(process.env.DELAY_SECONDS, 10);
+const DELAY_SECONDS = (!isNaN(parsedDelay) && parsedDelay > 0) ? parsedDelay : 7300;
+
+const parsedInitDelay = parseInt(process.env.INITIAL_DELAY_SECONDS, 10);
+const INITIAL_DELAY_SECONDS = (!isNaN(parsedInitDelay) && parsedInitDelay >= 0) ? parsedInitDelay : 600;
 
 let logs = [];
 let nextPostTime = null;
@@ -21,7 +27,9 @@ let isSending = false;
 
 function addLog(text) {
   const waktu = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
-  logs.unshift(`[${waktu} WIB] ${text}`);
+  // Amankan karakter HTML supaya respon error HTML dari Cloudflare tidak merusak tampilan log
+  const safeText = String(text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  logs.unshift(`[${waktu} WIB] ${safeText}`);
   if (logs.length > 50) logs.pop();
 }
 
@@ -34,8 +42,20 @@ app.use((req, res, next) => {
     res.set('WWW-Authenticate', 'Basic realm="Area Terkunci"');
     return res.status(401).send('Akses Ditolak');
   }
-  const [user, pass] = Buffer.from(auth.split(' ')[1], 'base64').toString().split(':');
+
+  const parts = auth.split(' ');
+  if (parts.length !== 2) {
+    res.set('WWW-Authenticate', 'Basic realm="Area Terkunci"');
+    return res.status(401).send('Format Auth Salah');
+  }
+
+  const decoded = Buffer.from(parts[1], 'base64').toString('utf8');
+  const colonIndex = decoded.indexOf(':');
+  const user = colonIndex !== -1 ? decoded.slice(0, colonIndex) : '';
+  const pass = colonIndex !== -1 ? decoded.slice(colonIndex + 1) : '';
+
   if (user === 'admin' && pass === WEB_PASS) return next();
+
   res.set('WWW-Authenticate', 'Basic realm="Area Terkunci"');
   return res.status(401).send('Password Salah');
 });
@@ -43,74 +63,83 @@ app.use((req, res, next) => {
 // 2. Fungsi Kirim Pesan ke Banyak Channel Discord
 async function kirimPesanDiscord() {
   if (isSending) return;
-  isSending = true;
 
   if (!DISCORD_TOKEN || CHANNEL_IDS.length === 0 || !HAS_ANY_MESSAGE) {
     addLog('⚠️ Gagal: DISCORD_TOKEN, CHANNEL_ID, atau MESSAGE_TEXT belum diisi di Render.');
-    isSending = false;
     return;
   }
 
+  isSending = true;
   const baseEndpoint = Buffer.from('aHR0cHM6Ly9kaXNjb3JkLmNvbS9hcGkvdjkvY2hhbm5lbHMv', 'base64').toString('utf8');
 
-  for (let i = 0; i < CHANNEL_IDS.length; i++) {
-    const id = CHANNEL_IDS[i];
-    const teksPesan = MESSAGES[i];
+  try {
+    for (let i = 0; i < CHANNEL_IDS.length; i++) {
+      const id = CHANNEL_IDS[i];
+      const teksPesan = MESSAGES[i];
 
-    // Cek apakah teks pesan untuk urutan channel ini kosong atau tidak ada
-    if (!teksPesan) {
-      addLog(`❌ Error di channel ${id} (Urutan ke-${i + 1}): Teks pesan kosong/belum diisi!`);
-      continue;
-    }
-
-    const apiUrl = `${baseEndpoint}${id}/messages`;
-
-    try {
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-          'Authorization': DISCORD_TOKEN,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ content: teksPesan })
-      });
-
-      if (response.ok) {
-        addLog(`✅ [${i + 1}/${CHANNEL_IDS.length}] Terkirim ke ${id}: "${teksPesan.substring(0, 25)}..."`);
-      } else {
-        // Kalau kena 429 (slowmode/global limit) atau error lain, cukup catat dan skip
-        const errData = await response.text();
-        addLog(`❌ Gagal di channel ${id} (Status ${response.status}): ${errData}`);
+      // Cek apakah teks pesan untuk urutan channel ini kosong atau belum diisi
+      if (!teksPesan) {
+        addLog(`❌ Error di channel ${id} (Urutan ke-${i + 1}): Teks pesan kosong/belum diisi!`);
+        continue;
       }
-    } catch (error) {
-      addLog(`❌ Error koneksi di channel ${id}: ${error.message}`);
-    }
 
-    // Jeda acak 3 - 6 detik antar channel
-    if (i < CHANNEL_IDS.length - 1) {
-      const randomDelay = Math.floor(Math.random() * 3000) + 3000;
-      await sleep(randomDelay);
+      const apiUrl = `${baseEndpoint}${id}/messages`;
+
+      try {
+        const response = await fetch(apiUrl, {
+          method: 'POST',
+          headers: {
+            'Authorization': DISCORD_TOKEN,
+            'Content-Type': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          },
+          body: JSON.stringify({ content: teksPesan })
+        });
+
+        if (response.ok) {
+          addLog(`✅ [${i + 1}/${CHANNEL_IDS.length}] Terkirim ke ${id}: "${teksPesan.substring(0, 25)}..."`);
+        } else {
+          // Kalau kena 429 atau error lain, cukup catat sekali tanpa spam retry
+          const errData = await response.text();
+          addLog(`❌ Gagal di channel ${id} (Status ${response.status}): ${errData}`);
+        }
+      } catch (error) {
+        addLog(`❌ Error koneksi di channel ${id}: ${error.message}`);
+      }
+
+      // Jeda acak 3 - 6 detik antar channel
+      if (i < CHANNEL_IDS.length - 1) {
+        const randomDelay = Math.floor(Math.random() * 3000) + 3000;
+        await sleep(randomDelay);
+      }
     }
+  } finally {
+    isSending = false;
+    nextPostTime = Date.now() + (DELAY_SECONDS * 1000);
+    setTimeout(kirimPesanDiscord, DELAY_SECONDS * 1000);
   }
-
-  isSending = false;
-  nextPostTime = Date.now() + (DELAY_SECONDS * 1000);
-  setTimeout(kirimPesanDiscord, DELAY_SECONDS * 1000);
 }
 
-// Jalankan siklus pertama
+// 3. Jalankan siklus pertama dengan jeda awal supaya tidak langsung menabrak limit saat baru deploy
 if (DISCORD_TOKEN && CHANNEL_IDS.length > 0 && HAS_ANY_MESSAGE) {
-  addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik setelah siklus selesai.`);
-  kirimPesanDiscord();
+  if (INITIAL_DELAY_SECONDS > 0) {
+    addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel. Kirim pertama dalam ${INITIAL_DELAY_SECONDS} detik...`);
+    nextPostTime = Date.now() + (INITIAL_DELAY_SECONDS * 1000);
+    setTimeout(kirimPesanDiscord, INITIAL_DELAY_SECONDS * 1000);
+  } else {
+    addLog(`🚀 Server dimulai. Target ${CHANNEL_IDS.length} channel, ulang tiap ${DELAY_SECONDS} detik.`);
+    kirimPesanDiscord();
+  }
 } else {
   addLog('⏸️ Bot standby. Silakan lengkapi Environment Variables di dashboard Render.');
 }
 
-// 3. Halaman Web Dashboard Monitor
+// 4. Halaman Web Dashboard Monitor
 app.get('/', (req, res) => {
-  const statusText = isSending 
-    ? 'Sedang mengirim pesan ke channel...' 
-    : `Kirim berikutnya dalam ~${nextPostTime ? Math.max(0, Math.round((nextPostTime - Date.now()) / 1000)) : 0} detik`;
+  const sisaDetik = nextPostTime ? Math.max(0, Math.round((nextPostTime - Date.now()) / 1000)) : 0;
+  const statusText = isSending
+    ? 'Sedang mengirim pesan ke channel...'
+    : `Kirim berikutnya dalam ~${sisaDetik} detik`;
 
   res.send(`
     <!DOCTYPE html>
@@ -123,7 +152,7 @@ app.get('/', (req, res) => {
         body { font-family: sans-serif; background: #121212; color: #e0e0e0; padding: 20px; max-width: 600px; margin: auto; }
         .card { background: #1e1e1e; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #333; }
         .timer { font-size: 1.2em; color: #4caf50; font-weight: bold; }
-        .log-box { background: #000; padding: 12px; border-radius: 6px; font-family: monospace; font-size: 0.85em; max-height: 350px; overflow-y: auto; line-height: 1.5; }
+        .log-box { background: #000; padding: 12px; border-radius: 6px; font-family: monospace; font-size: 0.85em; max-height: 350px; overflow-y: auto; line-height: 1.5; word-break: break-word; }
         button { background: #5865F2; color: white; border: none; padding: 10px 15px; border-radius: 5px; cursor: pointer; font-weight: bold; }
       </style>
     </head>
